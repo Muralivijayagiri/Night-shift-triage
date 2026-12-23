@@ -38,19 +38,22 @@ const REPRO_SCHEMA = {
   required: ['script'],
   additionalProperties: false,
 };
-const FILE_LOCATION_PATTERN = /((?:[A-Za-z]:[\\/][^\s:()]+)|(?:[^\s:()]+\.(?:js|mjs|cjs))):(\d+):(\d+)/;
+const SCRIPT_EXTENSION_PATTERN = /\.(?:js|mjs|cjs)$/;
+const STACK_LOCATION_SUFFIX_PATTERN = /:(\d+):(\d+)\)?$/;
+const WINDOWS_ABSOLUTE_PATH_PATTERN = /^[A-Za-z]:[\\/]/;
 
 export async function runReproducer({ bug, state, llmClient, memoryClient }) {
   state.issues ??= {};
   const activeLlm = await resolveLlmClient(llmClient);
   const startTime = Date.now();
-  const sandboxPath = path.join(os.tmpdir(), `sandbox-${bug.issueNumber}-${startTime}`);
+  let sandboxPath = null;
   let result;
   let sandboxCreated = false;
 
   try {
-    fs.mkdirSync(sandboxPath);
+    sandboxPath = fs.mkdtempSync(path.join(os.tmpdir(), `sandbox-${bug.issueNumber}-`));
     sandboxCreated = true;
+    restrictSandboxPermissions(sandboxPath);
     state.activeJob = {
       issueNumber: bug.issueNumber,
       state: 'SANDBOX_RUNNING',
@@ -88,7 +91,7 @@ export async function runReproducer({ bug, state, llmClient, memoryClient }) {
       errorOrigin: 'SANDBOX',
       stackTrace: getErrorMessage(error),
       reproSteps: defaultReproSteps(bug),
-      sandboxPath,
+      sandboxPath: sandboxPath ?? '',
     });
     result.durationMs = Date.now() - startTime;
 
@@ -98,11 +101,22 @@ export async function runReproducer({ bug, state, llmClient, memoryClient }) {
     await saveMemory(memoryClient, buildMemoryPayload(bug, state, result));
     return result;
   } finally {
-    if (sandboxCreated) {
+    if (sandboxCreated && sandboxPath) {
       cleanupSandbox(sandboxPath);
     }
     state.activeJob = null;
     saveState(state);
+  }
+}
+
+function restrictSandboxPermissions(sandboxPath) {
+  if (process.platform === 'win32') {
+    return;
+  }
+  try {
+    fs.chmodSync(sandboxPath, 0o700);
+  } catch (error) {
+    log('ERROR', `Failed to restrict sandbox permissions (${sandboxPath}): ${getErrorMessage(error)}`);
   }
 }
 
@@ -181,7 +195,7 @@ function writeReproScript(sandboxPath, script) {
 function readRepoContext(sandboxPath, bug) {
   const files = [];
   collectRepoFiles(sandboxPath, '', files);
-  files.sort();
+  files.sort((a, b) => a.localeCompare(b));
   let packageJson = '';
   try {
     packageJson = fs.readFileSync(path.join(sandboxPath, 'package.json'), 'utf8');
@@ -517,17 +531,17 @@ async function executeReproScript(sandboxPath) {
   return runCommand(
     NODE_BIN,
     [REPRO_SCRIPT],
-    { cwd: sandboxPath, env: buildScrubbedEnv() },
+    { cwd: sandboxPath, env: buildScrubbedEnv(sandboxPath) },
     TEST_TIMEOUT_MS,
   );
 }
 
-function buildScrubbedEnv() {
+function buildScrubbedEnv(sandboxPath) {
   return {
     PATH: process.env.PATH,
     NODE_ENV: 'test',
-    TEMP: process.env.TEMP,
-    TMP: process.env.TMP,
+    TEMP: sandboxPath,
+    TMP: sandboxPath,
   };
 }
 
@@ -669,12 +683,75 @@ function findRequireStackTop(output) {
 
 function findFirstStackFrame(output) {
   for (const line of output.split('\n')) {
-    const match = line.trim().match(/^at\s+(?:.*\()?([^\s()]+\.(?:js|mjs|cjs)):\d+:\d+\)?$/);
-    if (match) {
-      return match[1];
+    const location = parseStackLocation(line);
+    if (location) {
+      return location.filePath;
     }
   }
   return null;
+}
+
+function parseStackLocation(line) {
+  if (typeof line !== 'string') {
+    return null;
+  }
+  const text = line.trim();
+  if (!text.startsWith('at ')) {
+    return null;
+  }
+  return parseLocationSuffix(text);
+}
+
+function parseLocationFromLine(line) {
+  if (typeof line !== 'string') {
+    return null;
+  }
+  return parseLocationSuffix(line.trim());
+}
+
+function parseLocationSuffix(text) {
+  const suffix = text.match(STACK_LOCATION_SUFFIX_PATTERN);
+  if (!suffix) {
+    return null;
+  }
+  const candidate = extractLocationPath(text.slice(0, suffix.index));
+  if (!candidate) {
+    return null;
+  }
+  return {
+    filePath: candidate,
+    line: suffix[1],
+    column: suffix[2],
+  };
+}
+
+function extractLocationPath(prefix) {
+  const trimmed = prefix.trim();
+  const parenIndex = trimmed.lastIndexOf('(');
+  let candidate;
+  if (parenIndex !== -1) {
+    candidate = trimmed.slice(parenIndex + 1).trim();
+  } else {
+    const tokens = trimmed.split(/\s+/);
+    candidate = tokens[tokens.length - 1] ?? '';
+  }
+  if (!candidate || /[\s()]/.test(candidate)) {
+    return null;
+  }
+  if (candidate.startsWith('file://')) {
+    const withoutProtocol = candidate.slice('file://'.length);
+    candidate = process.platform === 'win32' && /^\/[A-Za-z]:\//.test(withoutProtocol)
+      ? withoutProtocol.slice(1)
+      : withoutProtocol;
+  }
+  const isWindowsAbsolute = WINDOWS_ABSOLUTE_PATH_PATTERN.test(candidate);
+  if (!isWindowsAbsolute && !SCRIPT_EXTENSION_PATTERN.test(candidate)) {
+    return null;
+  }
+  if (candidate.includes(':') && !isWindowsAbsolute) {
+    return null;
+  }
+  return candidate;
 }
 
 function extractLocation(stackTrace, sandboxPath) {
@@ -685,18 +762,18 @@ function extractLocation(stackTrace, sandboxPath) {
     if (line.includes(REPRO_SCRIPT)) {
       continue;
     }
-    const match = line.match(FILE_LOCATION_PATTERN);
-    if (!match) {
+    const location = parseLocationFromLine(line);
+    if (!location) {
       continue;
     }
-    const filePath = normalizeLocationPath(match[1], sandboxPath);
-    return `${filePath}:${match[2]}:${match[3]}`;
+    const filePath = normalizeLocationPath(location.filePath, sandboxPath);
+    return `${filePath}:${location.line}:${location.column}`;
   }
   return null;
 }
 
 function normalizeLocationPath(filePath, sandboxPath) {
-  if (path.isAbsolute(filePath)) {
+  if (sandboxPath && path.isAbsolute(filePath)) {
     const relative = path.relative(sandboxPath, filePath).replace(/\\/g, '/');
     if (relative && !relative.startsWith('..')) {
       return relative;
@@ -791,7 +868,7 @@ function runCommand(command, args, options, timeoutMs) {
       }
       timedOut = true;
       log('ERROR', `Command timed out after ${timeoutMs}ms: ${command}`);
-      killProcessTree(child).finally(() => {
+      void killProcessTree(child).finally(() => {
         finish({
           exitCode: null,
           stdout: '',
