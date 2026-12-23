@@ -1,5 +1,4 @@
 import 'dotenv/config';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Octokit } from '@octokit/rest';
@@ -13,10 +12,9 @@ import { runReporter } from './agents/reporter.js';
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 const POLL_INTERVAL_MS = 15 * 60 * 1000;
 const MAX_ISSUES_PER_CYCLE = 5;
-const MEMORY_PATH = path.join(ROOT_DIR, 'runs', 'omega-memory.json');
 const REQUIRED_ENV_VARS = ['GITHUB_TOKEN', 'REPO_OWNER', 'REPO_NAME'];
 const OMEGA_MEMORY_MODULE = '@future-agi/omega-memory';
-const LLM_PROVIDER_ENV_KEYS = ['OPENROUTER_API_KEY', 'GROQ_API_KEY', 'XAI_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY'];
+const LLM_PROVIDER_ENV_KEYS = ['GROQ_API_KEY', 'OPENROUTER_API_KEY', 'XAI_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY'];
 const MEMORY_METHOD_NAMES = ['addMemory', 'save', 'store', 'remember', 'record', 'add'];
 
 function loadConfig() {
@@ -95,18 +93,10 @@ function createMemoryClient(memoryModule) {
 function instantiateMemoryStore(memoryModule) {
   const candidates = [memoryModule, memoryModule?.default, memoryModule?.stores]
     .filter((candidate) => candidate && typeof candidate === 'object');
-  let inMemoryCtor = null;
   for (const candidate of candidates) {
-    if (typeof candidate.FileMemoryStore === 'function') {
-      fs.mkdirSync(path.dirname(MEMORY_PATH), { recursive: true });
-      return new candidate.FileMemoryStore(MEMORY_PATH);
+    if (typeof candidate.InMemoryMemoryStore === 'function') {
+      return new candidate.InMemoryMemoryStore();
     }
-    if (!inMemoryCtor && typeof candidate.InMemoryMemoryStore === 'function') {
-      inMemoryCtor = candidate.InMemoryMemoryStore;
-    }
-  }
-  if (inMemoryCtor) {
-    return new inMemoryCtor();
   }
   const memoryStoreCtor = candidates.map((candidate) => candidate.MemoryStore).find((ctor) => typeof ctor === 'function');
   if (memoryStoreCtor) {

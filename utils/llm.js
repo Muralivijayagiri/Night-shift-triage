@@ -1,13 +1,14 @@
 import { log } from './logger.js';
 
 const PROVIDER_ORDER = [
-  { name: 'openrouter', apiKeyEnv: 'OPENROUTER_API_KEY', modelEnv: 'OPENROUTER_MODEL', defaultModel: 'openai/gpt-4o-mini', prefix: 'openrouter' },
   { name: 'groq', apiKeyEnv: 'GROQ_API_KEY', modelEnv: 'GROQ_MODEL', defaultModel: 'openai/gpt-oss-120b', prefix: 'groq' },
+  { name: 'openrouter', apiKeyEnv: 'OPENROUTER_API_KEY', modelEnv: 'OPENROUTER_MODEL', defaultModel: 'openai/gpt-4o-mini', prefix: 'openrouter' },
   { name: 'xai', apiKeyEnv: 'XAI_API_KEY', modelEnv: 'XAI_MODEL', defaultModel: 'grok-4', prefix: 'xai' },
   { name: 'gemini', apiKeyEnv: 'GEMINI_API_KEY', modelEnv: 'GEMINI_MODEL', defaultModel: 'gemini-3.5-flash', prefix: 'google' },
   { name: 'openai', apiKeyEnv: 'OPENAI_API_KEY', modelEnv: 'OPENAI_MODEL', defaultModel: 'gpt-4o-mini', prefix: 'openai' },
 ];
-const FALLBACK_STATUSES = new Set([401, 403, 429]);
+const FALLBACK_STATUSES = new Set([401, 402, 403, 429]);
+const MAX_JSON_VALIDATION_ATTEMPTS = 2;
 const OMEGA_CORE_MODULE = '@future-agi/omega-core';
 const OMEGA_SDK_MODULE = '@future-agi/omega-sdk';
 
@@ -83,7 +84,21 @@ export async function createLlmClient({ env = process.env, appFactory } = {}) {
       }
 
       try {
-        const result = await app.runJson(extractPrompt(request), { output: request?.schema ?? {} });
+        let result = null;
+        for (let attempt = 1; attempt <= MAX_JSON_VALIDATION_ATTEMPTS; attempt += 1) {
+          try {
+            result = await app.runJson(extractPrompt(request), { output: request?.schema ?? {} });
+            break;
+          } catch (error) {
+            const shouldRetry = attempt < MAX_JSON_VALIDATION_ATTEMPTS
+              && getHttpStatus(error) === 400
+              && isJsonValidateFailedError(error);
+            if (!shouldRetry) {
+              throw error;
+            }
+            log('LLM', `LLM provider ${entry.spec} returned HTTP 400 json_validate_failed; retrying once`);
+          }
+        }
         activeIndex = index;
         if (lastSuccessSpec !== entry.spec) {
           log('LLM', `LLM provider succeeded: ${entry.spec}`);
@@ -180,8 +195,37 @@ function getHttpStatus(error) {
     return numeric;
   }
   const text = [error?.message, error?.cause?.message].filter(Boolean).join(' ');
-  const match = text.match(/\b(401|403|429)\b/);
+  const match = text.match(/\b(400|401|402|403|429)\b/);
   return match ? Number(match[1]) : null;
+}
+
+function isJsonValidateFailedError(error) {
+  const details = [
+    error?.message,
+    error?.code,
+    error?.type,
+    error?.cause?.message,
+    safeStringify(error?.response?.data),
+    safeStringify(error?.cause?.response?.data),
+    safeStringify(error?.data),
+    safeStringify(error?.body),
+    safeStringify(error?.error),
+  ].filter((part) => typeof part === 'string' && part.length > 0);
+  return /json_validate_failed/i.test(details.join(' '));
+}
+
+function safeStringify(value) {
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  try {
+    return JSON.stringify(value);
+  } catch (error) {
+    return '';
+  }
 }
 
 function readEnv(env, name) {

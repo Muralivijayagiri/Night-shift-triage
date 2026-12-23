@@ -12,6 +12,21 @@ const CLONE_TIMEOUT_MS = 60_000;
 const INSTALL_TIMEOUT_MS = 120_000;
 const TEST_TIMEOUT_MS = 30_000;
 const REPRO_SCRIPT = 'repro_issue.js';
+const REPO_FILE_LIST_LIMIT = 400;
+const PACKAGE_JSON_MAX_CHARS = 8000;
+const MAX_SOURCE_SNIPPETS = 3;
+const SOURCE_FILE_MAX_CHARS = 6000;
+const EXCLUDED_REPO_DIRS = new Set(['node_modules', '.git']);
+const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs']);
+const KEYWORD_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'when', 'then',
+  'have', 'has', 'not', 'but', 'are', 'was', 'were', 'will', 'can', 'could',
+  'should', 'would', 'does', 'did', 'bug', 'issue', 'error', 'errors', 'also',
+  'after', 'before', 'while', 'only', 'some', 'more', 'than', 'them', 'they',
+  'their', 'there', 'where', 'which', 'what', 'your', 'you', 'our', 'its',
+  'use', 'using', 'used', 'get', 'set', 'new', 'old', 'all', 'any', 'one',
+  'two', 'via', 'per', 'expected', 'actual', 'should', 'must', 'reproduce',
+]);
 const LLM_METHODS = ['generateJSON', 'completeJSON', 'generateStructured', 'generateObject', 'complete', 'generate'];
 const MEMORY_METHODS = ['addMemory', 'save', 'store', 'remember', 'record', 'add'];
 const REPRO_SCHEMA = {
@@ -52,12 +67,13 @@ export async function runReproducer({ bug, state, llmClient, memoryClient }) {
     setActiveStep(state, 'INSTALLING_DEPS');
     await installDependencies(sandboxPath);
 
+    const repoContext = readRepoContext(sandboxPath, bug);
     setActiveStep(state, 'GENERATING_TEST');
-    const generated = await generateReproScript(activeLlm, bug);
+    const generated = await generateReproScript(activeLlm, bug, null, repoContext);
     writeReproScript(sandboxPath, generated.script);
 
     setActiveStep(state, 'RUNNING_TEST');
-    result = await runReproTest({ bug, sandboxPath, llmClient: activeLlm, state, generated });
+    result = await runReproTest({ bug, sandboxPath, llmClient: activeLlm, state, generated, repoContext });
     result.durationMs = Date.now() - startTime;
 
     saveIssueResult(state, bug, result);
@@ -133,7 +149,7 @@ function assertCommandSuccess(result, label) {
   }
 }
 
-async function runReproTest({ bug, sandboxPath, llmClient, state, generated }) {
+async function runReproTest({ bug, sandboxPath, llmClient, state, generated, repoContext }) {
   let current = generated;
   const firstRun = await executeReproScript(sandboxPath);
   const firstOutput = getCombinedOutput(firstRun);
@@ -151,7 +167,7 @@ async function runReproTest({ bug, sandboxPath, llmClient, state, generated }) {
   current = await generateReproScript(llmClient, bug, {
     previousScript: current.script,
     previousError: firstOutput,
-  });
+  }, repoContext);
   writeReproScript(sandboxPath, current.script);
 
   const secondRun = await executeReproScript(sandboxPath);
@@ -162,8 +178,190 @@ function writeReproScript(sandboxPath, script) {
   fs.writeFileSync(path.join(sandboxPath, REPRO_SCRIPT), script, 'utf8');
 }
 
-async function generateReproScript(llmClient, bug, correction = null) {
-  const prompt = buildReproPrompt(bug, correction);
+function readRepoContext(sandboxPath, bug) {
+  const files = [];
+  collectRepoFiles(sandboxPath, '', files);
+  files.sort();
+  let packageJson = '';
+  try {
+    packageJson = fs.readFileSync(path.join(sandboxPath, 'package.json'), 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      log('ERROR', `Failed to read package.json: ${getErrorMessage(error)}`);
+    }
+  }
+  let packageObj = null;
+  if (packageJson) {
+    try {
+      packageObj = JSON.parse(packageJson);
+    } catch (error) {
+      log('ERROR', `Failed to parse package.json: ${getErrorMessage(error)}`);
+    }
+  }
+  return {
+    files,
+    packageJson: packageJson.length > PACKAGE_JSON_MAX_CHARS
+      ? `${packageJson.slice(0, PACKAGE_JSON_MAX_CHARS)}...`
+      : packageJson,
+    sourceSnippets: selectSourceSnippets(sandboxPath, files, packageObj, bug),
+  };
+}
+
+function selectSourceSnippets(sandboxPath, files, packageObj, bug) {
+  const sourceFiles = files.filter((file) => SOURCE_EXTENSIONS.has(path.posix.extname(file).toLowerCase()));
+  if (sourceFiles.length === 0) {
+    return [];
+  }
+  const mainEntry = resolveMainEntry(packageObj, sourceFiles);
+  const keywords = extractKeywords(bug);
+  const scored = [];
+
+  for (const file of sourceFiles) {
+    const excerpt = readFileExcerpt(sandboxPath, file);
+    if (!excerpt) {
+      continue;
+    }
+    const lowerFile = file.toLowerCase();
+    const lowerContent = excerpt.text.toLowerCase();
+    const isMainEntry = file === mainEntry;
+    const isUnderSrc = lowerFile.startsWith('src/') || lowerFile.includes('/src/');
+    const matchesPath = keywords.some((keyword) => lowerFile.includes(keyword));
+    const matchesContent = keywords.some((keyword) => lowerContent.includes(keyword));
+    if (!isMainEntry && !isUnderSrc && !matchesPath && !matchesContent) {
+      continue;
+    }
+    let score = 0;
+    if (isMainEntry) {
+      score += 100;
+    }
+    if (isUnderSrc) {
+      score += 15;
+    }
+    if (matchesPath) {
+      score += 10;
+    }
+    if (matchesContent) {
+      score += 3;
+    }
+    for (const keyword of keywords) {
+      if (lowerFile.includes(keyword)) {
+        score += 2;
+      }
+      if (lowerContent.includes(keyword)) {
+        score += 1;
+      }
+    }
+    scored.push({
+      path: file,
+      content: excerpt.text,
+      truncated: excerpt.truncated,
+      score,
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+  return scored.slice(0, MAX_SOURCE_SNIPPETS).map((item) => ({
+    path: item.path,
+    content: item.content,
+    truncated: item.truncated,
+  }));
+}
+
+function resolveMainEntry(packageObj, files) {
+  if (!packageObj || typeof packageObj !== 'object' || typeof packageObj.main !== 'string') {
+    return null;
+  }
+  const raw = packageObj.main.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!raw) {
+    return null;
+  }
+  const candidates = [raw];
+  if (!path.posix.extname(raw)) {
+    candidates.push(`${raw}.js`, `${raw}.mjs`, `${raw}.cjs`, `${raw}/index.js`);
+  }
+  const fileSet = new Set(files);
+  return candidates.find((candidate) => fileSet.has(candidate)) ?? null;
+}
+
+function readFileExcerpt(sandboxPath, relativePath) {
+  let fd = null;
+  try {
+    const fullPath = path.join(sandboxPath, ...relativePath.split('/'));
+    const stat = fs.statSync(fullPath);
+    if (!stat.isFile()) {
+      return null;
+    }
+    const length = Math.min(stat.size, SOURCE_FILE_MAX_CHARS);
+    const buffer = Buffer.alloc(length);
+    fd = fs.openSync(fullPath, 'r');
+    const bytesRead = fs.readSync(fd, buffer, 0, length, 0);
+    return {
+      text: buffer.subarray(0, bytesRead).toString('utf8'),
+      truncated: stat.size > SOURCE_FILE_MAX_CHARS,
+    };
+  } catch (error) {
+    log('ERROR', `Failed to read source file ${relativePath}: ${getErrorMessage(error)}`);
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (error) {
+        log('ERROR', `Failed to close source file ${relativePath}: ${getErrorMessage(error)}`);
+      }
+    }
+  }
+}
+
+function extractKeywords(bug) {
+  const text = [bug?.title, bug?.body, bug?.reasoning]
+    .filter((value) => typeof value === 'string')
+    .join(' ')
+    .toLowerCase();
+  const keywords = new Set();
+  for (const word of text.match(/[a-z][a-z0-9_-]{2,}/g) ?? []) {
+    if (word.length < 3 || KEYWORD_STOP_WORDS.has(word)) {
+      continue;
+    }
+    keywords.add(word);
+    if (word.endsWith('s') && word.length > 4) {
+      keywords.add(word.slice(0, -1));
+    }
+    if (keywords.size >= 200) {
+      break;
+    }
+  }
+  return [...keywords];
+}
+
+function collectRepoFiles(rootDir, relativeDir, files) {
+  if (files.length >= REPO_FILE_LIST_LIMIT) {
+    return;
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(path.join(rootDir, relativeDir), { withFileTypes: true });
+  } catch (error) {
+    log('ERROR', `Failed to list repository directory ${relativeDir || '.'}: ${getErrorMessage(error)}`);
+    return;
+  }
+  for (const entry of entries) {
+    if (files.length >= REPO_FILE_LIST_LIMIT) {
+      return;
+    }
+    if (entry.isDirectory()) {
+      if (EXCLUDED_REPO_DIRS.has(entry.name)) {
+        continue;
+      }
+      collectRepoFiles(rootDir, path.posix.join(relativeDir, entry.name), files);
+    } else if (entry.isFile()) {
+      files.push(path.posix.join(relativeDir, entry.name));
+    }
+  }
+}
+
+async function generateReproScript(llmClient, bug, correction = null, repoContext = null) {
+  const prompt = buildReproPrompt(bug, correction, repoContext);
   const response = await callLLM(llmClient, prompt);
   const parsed = parseReproResponse(response);
   const script = parsed.script.trim();
@@ -176,17 +374,27 @@ async function generateReproScript(llmClient, bug, correction = null) {
   };
 }
 
-function buildReproPrompt(bug, correction) {
+function buildReproPrompt(bug, correction, repoContext) {
   const lines = [
     'Write a minimal, self-contained Node.js script named repro_issue.js that reproduces the issue below.',
     'If the script creates an HTTP server, wrap the fetch/request call in try { ... } finally { server.close(); } so the server never hangs.',
     'If the bug is reproduced, throw an Error or exit with a non-zero code. If it is not reproduced, print a message and exit with code 0.',
     'Use only installed repository dependencies and Node built-ins. Do not modify existing repository source files.',
+    'ONLY import/require files that exist in the provided file list. Do NOT guess src/app if it is not listed.',
     '',
     `Title: ${bug.title ?? ''}`,
     `Body: ${bug.body ?? '(empty)'}`,
     `Category: ${bug.category ?? 'bug'}`,
     `Reasoning: ${bug.reasoning ?? ''}`,
+    '',
+    'Repository files (excluding node_modules and .git):',
+    repoContext?.files?.length ? repoContext.files.join('\n') : '(none)',
+    '',
+    'package.json:',
+    repoContext?.packageJson ? repoContext.packageJson : '(not present)',
+    '',
+    'Relevant repository source files (use these for the exact route path, HTTP method, and payload fields from the real code):',
+    formatSourceSnippets(repoContext?.sourceSnippets),
     '',
     'Respond with strict JSON only: {"script":"<full repro_issue.js source>","reproSteps":"<short steps>"}.',
   ];
@@ -202,6 +410,15 @@ function buildReproPrompt(bug, correction) {
     );
   }
   return lines.join('\n');
+}
+
+function formatSourceSnippets(snippets) {
+  if (!Array.isArray(snippets) || snippets.length === 0) {
+    return '(none)';
+  }
+  return snippets
+    .map((snippet) => `--- ${snippet.path}${snippet.truncated ? ' (truncated)' : ''} ---\n${snippet.content}`)
+    .join('\n\n');
 }
 
 async function callLLM(llmClient, prompt) {

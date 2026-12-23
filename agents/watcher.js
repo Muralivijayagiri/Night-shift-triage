@@ -144,21 +144,21 @@ async function classifyIssue({ issue, llmClient, repoIssues, recentIssues }) {
 }
 
 function buildTriagePrompt({ issue, repoIssues, recentIssues }) {
-  const repoCandidates = repoIssues.filter((candidate) => candidate.number !== issue.number);
-  const recentCandidates = recentIssues.filter((candidate) => candidate.issueNumber !== issue.number);
+  const repoCandidates = repoIssues.filter((candidate) => getIssueNumber(candidate) !== issue.number);
+  const recentCandidates = recentIssues.filter((candidate) => getIssueNumber(candidate) !== issue.number);
   return [
     'You triage GitHub issues for a Node.js/API bug reproduction crew.',
     'Choose exactly one category: "bug" (runtime/logic bug or API/route bug), "duplicate", "needs-info", "out-of-scope", or "non-bug".',
-    'Use "duplicate" only when the issue has the same root cause as an existing issue or an issue triaged earlier in this cycle; set duplicateOf to its issue number.',
+    'Use "duplicate" ONLY when a DIFFERENT previously processed issue (from state or triaged earlier in this cycle) has the exact same root cause; set duplicateOf to that other issue number. Unprocessed open issues are not candidates. Never mark an issue as a duplicate of itself.',
     '',
     `Issue #${issue.number}: ${issue.title}`,
     `Body: ${issue.body ?? '(empty)'}`,
     `Labels: ${formatLabels(issue.labels)}`,
     '',
-    'Existing repository issues (for duplicate detection):',
+    'Previously processed repository issues (for duplicate detection, current issue excluded):',
     formatCandidateIssues(repoCandidates),
     '',
-    'Issues triaged earlier in this cycle (for duplicate detection):',
+    'Issues triaged earlier in this cycle (for duplicate detection, current issue excluded):',
     formatCandidateIssues(recentCandidates),
     '',
     'Respond with strict JSON only: {"category":"...","confidence":0.0,"duplicateOf":null,"reasoning":"..."}.',
@@ -301,6 +301,16 @@ function normalizeDuplicateOf(value) {
   return null;
 }
 
+function getIssueNumber(item) {
+  if (Number.isInteger(item?.issueNumber)) {
+    return item.issueNumber;
+  }
+  if (Number.isInteger(item?.number)) {
+    return item.number;
+  }
+  return null;
+}
+
 function resolveDuplicateOf(category, duplicateOf, issue, repoIssues, recentIssues) {
   if (category !== 'duplicate') {
     return null;
@@ -314,10 +324,11 @@ function resolveDuplicateOf(category, duplicateOf, issue, repoIssues, recentIssu
     return null;
   }
   const match = [...repoIssues, ...recentIssues].find((candidate) => {
-    const number = candidate.issueNumber ?? candidate.number;
-    return number !== issue.number && normalizeTitle(candidate.title) === targetTitle;
+    const number = getIssueNumber(candidate);
+    return number !== null && number !== issue.number && normalizeTitle(candidate.title) === targetTitle;
   });
-  return match ? (match.issueNumber ?? match.number) : null;
+  const matchNumber = getIssueNumber(match);
+  return matchNumber !== issue.number ? matchNumber : null;
 }
 
 function normalizeTitle(title) {
@@ -395,24 +406,31 @@ async function saveMemory(memoryClient, summary) {
 }
 
 function buildRepoIssueIndex(openIssues, state) {
-  const issues = new Map();
+  const openByNumber = new Map();
   for (const item of openIssues) {
     if (item.pull_request || hasLabel(item, 'night-shift-report')) {
       continue;
     }
-    issues.set(item.number, {
-      number: item.number,
-      title: item.title,
-      body: item.body ?? '',
-    });
+    openByNumber.set(item.number, item);
   }
 
+  const issues = new Map();
   for (const [numberKey, entry] of Object.entries(state.issues ?? {})) {
     const number = Number(numberKey);
-    if (!Number.isInteger(number) || issues.has(number) || !entry?.title) {
+    if (!Number.isInteger(number)) {
       continue;
     }
-    issues.set(number, { number, title: entry.title, body: '' });
+    const openItem = openByNumber.get(number);
+    const title = entry?.title ?? openItem?.title;
+    if (!title) {
+      continue;
+    }
+    issues.set(number, {
+      number,
+      title,
+      body: openItem?.body ?? '',
+      category: entry?.category,
+    });
   }
   return [...issues.values()];
 }
