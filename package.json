@@ -1,0 +1,20 @@
+{
+  "name": "night-shift-triage",
+  "version": "1.0.0",
+  "description": "Automated GitHub Issue Triage & Sandbox Verification Crew",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "*",
+    "@future-agi/omega-memory": "*",
+    "@future-agi/omega-sdk": "*",
+    "@octokit/rest": "^21.0.0",
+    "dotenv": "^16.4.5"
+  }
+}

@@ -1,0 +1,6 @@
+node_modules/
+.env
+runs/
+checkpoint.json
+checkpoint.json.tmp
+MORNING_REPORT.md
